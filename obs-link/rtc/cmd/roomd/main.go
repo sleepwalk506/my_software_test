@@ -2,14 +2,14 @@
 package main
 
 import (
-	"archive/zip"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sleepwalk506/my_software_test/obs-link/rtc/internal/protocol"
@@ -32,11 +33,9 @@ func randomID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Never export the signing key to either peer. Both installations trust only
-// this certificate and use the same random admission token.
 func initialize(dir, address string) error {
 	ip := net.ParseIP(address).To4()
-	if ip == nil || (!ip.IsLoopback() && !publicIP(ip)) {
+	if ip == nil || (ip.String() != "127.0.0.1" && !protocol.PublicIP(ip)) {
 		return errors.New("expected public IPv4")
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -61,15 +60,12 @@ func initialize(dir, address string) error {
 	}
 	pub := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	priv := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	data, err := json.Marshal(protocol.Config{IP: ip.String(), Token: randomID(), Certificate: string(pub)})
-	if err != nil {
-		return err
-	}
+	data := []byte(protocol.NewHost(ip, der))
 	// Refuse to silently rotate the installed certificate or admission token.
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	for file, content := range map[string][]byte{"room.json": data, "server.crt": pub, "server.key": priv} {
+	for file, content := range map[string][]byte{"host.key": data, "server.crt": pub, "server.key": priv} {
 		if err = os.WriteFile(filepath.Join(dir, file), content, 0600); err != nil {
 			return err
 		}
@@ -77,83 +73,49 @@ func initialize(dir, address string) error {
 	return nil
 }
 
-const binDir = "obs-link/bin/64bit/"
-
-func bundle(tmpl, out string, config []byte) error {
-	src, err := zip.OpenReader(tmpl)
+func loadHost(dir string) (protocol.Host, string, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "host.key"))
 	if err != nil {
-		return err
+		return protocol.Host{}, "", err
 	}
-	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(out), ".room*.zip")
+	code := strings.TrimSpace(string(raw))
+	host, err := protocol.ParseHost(code)
 	if err != nil {
-		return err
+		return protocol.Host{}, "", err
 	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	dst := zip.NewWriter(tmp)
-	found := map[string]bool{}
-	for _, entry := range src.File {
-		if !filepath.IsLocal(entry.Name) || entry.Name == binDir+"room.json" || found[entry.Name] {
-			return errors.New("invalid template entry")
-		}
-		found[entry.Name] = true
-		// A deflated empty directory may have non-zero compressed size.
-		// Recreate it rather than copying those bytes into a directory.
-		if entry.FileInfo().IsDir() {
-			if _, err = dst.Create(entry.Name); err != nil {
-				return err
-			}
-			continue
-		}
-		if err = dst.Copy(entry); err != nil {
-			return err
-		}
-	}
-	if !found[binDir+"obs-link.dll"] || !found[binDir+"obs-link-rtc.exe"] {
-		return errors.New("incomplete plugin template")
-	}
-	w, err := dst.Create(binDir + "room.json")
+	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key"))
 	if err != nil {
-		return err
+		return protocol.Host{}, "", err
 	}
-	if _, err = w.Write(config); err != nil {
-		return err
+	hash := sha256.Sum256(cert.Certificate[0])
+	if !bytes.Equal(hash[:], host.Pin) || cert.Leaf.VerifyHostname(host.IP) != nil || !time.Now().Before(cert.Leaf.NotAfter) {
+		return protocol.Host{}, "", errors.New("invalid or expired server identity")
 	}
-	if err = dst.Close(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), out)
+	return host, code, nil
 }
 
 func run() error {
 	dir := flag.String("dir", "state", "private state directory")
-	ip := flag.String("ip", "", "public IPv4 (init)")
-	bind := flag.String("bind", "127.0.0.1", "local listen address (serve)")
-	tmpl := flag.String("template", "windows-template.zip", "plugin template")
-	output := flag.String("out", "obs-link-invite.zip", "configured client archive")
+	ip := flag.String("ip", "", "public IPv4")
+	bind := flag.String("bind", "127.0.0.1", "local listen address")
 	flag.Parse()
 	action := flag.Arg(0)
 	if action == "init" {
 		return initialize(*dir, *ip)
 	}
-	raw, err := os.ReadFile(filepath.Join(*dir, "room.json"))
+	cfg, setup, err := loadHost(*dir)
 	if err != nil {
 		return err
 	}
-	var cfg protocol.Config
-	if json.Unmarshal(raw, &cfg) != nil || len(cfg.Token) != 64 || net.ParseIP(cfg.IP).To4() == nil {
-		return errors.New("invalid server config")
-	}
 	if *ip != "" && *ip != cfg.IP {
-		return errors.New("existing state uses another IP; see deployment guide")
+		return errors.New("existing state uses another IP")
 	}
 	switch action {
-	case "bundle":
-		return bundle(*tmpl, *output, raw)
+	case "host-code":
+		fmt.Println(setup)
+		return nil
+	case "check":
+		return nil
 	case "serve":
 		if net.ParseIP(*bind).To4() == nil || (net.ParseIP(cfg.IP).IsLoopback() && *bind != "127.0.0.1") {
 			return errors.New("invalid bind address")
@@ -165,14 +127,14 @@ func run() error {
 		}
 		defer relay.Close()
 		mux := http.NewServeMux()
-		mux.HandleFunc("GET /v1", h.signal)
+		mux.HandleFunc("GET /v2", h.signal)
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
 		server := http.Server{Addr: net.JoinHostPort(*bind, "8443"), Handler: mux, ReadHeaderTimeout: 5 * time.Second,
 			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
 		fmt.Println("OBS Link listening on", server.Addr)
 		return server.ListenAndServeTLS(filepath.Join(*dir, "server.crt"), filepath.Join(*dir, "server.key"))
 	default:
-		return errors.New("choose init, bundle or serve")
+		return errors.New("choose init, check, host-code or serve")
 	}
 }
 func main() {

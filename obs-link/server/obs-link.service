@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 DynamicUser=yes
-LoadCredential=room.json:/var/lib/obs-link/room.json
-LoadCredential=server.crt:/var/lib/obs-link/server.crt
-LoadCredential=server.key:/var/lib/obs-link/server.key
+LoadCredential=host.key:/var/lib/obs-link-v2/host.key
+LoadCredential=server.crt:/var/lib/obs-link-v2/server.crt
+LoadCredential=server.key:/var/lib/obs-link-v2/server.key
 ExecStart=/usr/local/bin/obs-roomd -dir %d -bind 0.0.0.0 serve
 Restart=on-failure
 RestartSec=5

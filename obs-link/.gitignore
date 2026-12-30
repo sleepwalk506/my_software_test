@@ -6,3 +6,5 @@ room.json
 server.key
 server.crt
 *invite*.zip
+host.key
+host-v2.dat

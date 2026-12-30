@@ -12,3 +12,4 @@ bash build-windows.sh
         -o ../build/linux/obs-roomd ./cmd/roomd
 )
 python3 server/package.py
+makensis -V2 -INPUTCHARSET UTF8 setup.nsi

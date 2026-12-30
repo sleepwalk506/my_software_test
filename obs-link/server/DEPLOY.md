@@ -1,6 +1,6 @@
 # OBS 双人连线 · 自建房间服务器
 
-你们只需要一台能持续在线的云服务器，任意一人管理即可。服务安装好后，两位主播安装同一份专属插件，之后只需创建房间、输入房间号。电脑上不用装 VPN，也不用给家庭宽带办公网 IP。两人仍分别用 OBS 向自己的直播间推流。
+两人使用同一份 `OBS-Link-Setup-x64.exe`，服务器单独部署。房主只需首次绑定，加入者只填房间号。服务器不打包、不分发客户端。与旧版服务器协议不兼容，升级时先结束旧连线。新版使用独立的服务端身份和配置目录。
 
 ## 1. 租一台云服务器
 
@@ -27,43 +27,51 @@
 | UDP 3478、TCP 3478 | 同上 | STUN 和 TURN |
 | UDP 49160–49200 | 两端及本机公网 IP，地址常变时可放行 IPv4 互联网 | 中转数据 |
 
-只在服务器开放这些业务端口。插件会主动发起连接。请确认运营商、云厂商及公司网络允许使用这些协议。无需申请域名，脚本会针对公网 IPv4 生成专用证书，客户端只信任包中这张证书。
+只在服务器开放这些业务端口。插件会主动发起连接。请确认运营商、云厂商及公司网络允许使用这些协议。无需申请域名，脚本会针对公网 IPv4 生成专用证书，客户端根据房主绑定码或一次性房间号校验证书。
 
 ## 3. 从 Windows 上传并安装
 
-解压 `obs-link-room-server-linux-x64.zip`，在有 `server.tar.gz` 的目录打开 PowerShell。使用系统的 OpenSSH 客户端。先把下面的示例 IP 和用户名改成控制台显示的实际值。若使用非默认私钥，可在每条 ssh 和 scp 命令后紧跟 `-i "C:\密钥目录\云主机.pem"`。首次连接请与云厂商控制台核对 SSH 主机指纹。
+解压 `obs-link-v2-server-linux-x64.zip`，在有 `server.tar.gz` 的目录打开 PowerShell。使用系统的 OpenSSH 客户端。先把下面的示例 IP 和用户名改成控制台显示的实际值。若使用非默认私钥，可在每条 ssh 和 scp 命令后紧跟 `-i "C:\密钥目录\云主机.pem"`。首次连接请与云厂商控制台核对 SSH 主机指纹。
 
 ```powershell
 $ip = "203.0.113.10"
 $vps = "ubuntu@$ip"
 scp .\server.tar.gz "${vps}:server.tar.gz"
 ssh -t $vps "mkdir -p obs-room && chmod 700 obs-room && tar -xzf server.tar.gz -C obs-room && cd obs-room && sudo bash install.sh $ip"
-scp "${vps}:obs-room/obs-link-invite.zip" .\obs-link-invite.zip
 ```
 
-若云厂商仅提供 root 登录，把用户名改为 root，命令中的 `sudo bash` 可改成 `bash`。若系统缺少 curl，先通过 SSH 执行 `sudo apt-get update && sudo apt-get install -y curl`。安装脚本只在远端服务器运行。它会安装独立服务 `obs-link.service` 并设为开机启动，不会修改防火墙。看到 OK 后再下载插件包。服务端和 Windows 辅助程序均已预编译，无需安装 Go、Docker 或其他运行时。
+若云厂商仅提供 root 登录，把用户名改为 root，命令中的 `sudo bash` 可改成 `bash`。若系统缺少 curl，先通过 SSH 执行 `sudo apt-get update && sudo apt-get install -y curl`。服务端已预编译，不需要 Go 或 Docker。脚本安装 `obs-link.service` 并设为开机启动，不修改防火墙。
 
-## 4. 两人安装与验收
+## 4. 仅房主首次绑定
 
-**只把生成的 `obs-link-invite.zip` 私下分享给对方。** 里面有共同的服务器访问凭证，持有者也能在此服务器建房。不要把包或其中的 room.json 发到公开群、网盘公开链接或 GitHub。服务器私钥在 `/var/lib/obs-link/server.key`，不要下载或分享。
+1. 安装成功后终端将显示一行以 **OBS2-** 开头的房主绑定码。只在私密终端中操作，复制完整一行。请勿分享、截屏或记录到公开日志。它包含建房凭证和服务器证书指纹。
+2. 完全退出 OBS 后，双方使用同一个 `OBS-Link-Setup-x64.exe` 安装。若装过旧版，先备份并移走旧插件目录。房主在 OBS 中添加「双人连线」，点「房主设置 · 从剪贴板绑定服务器」。看到「服务器已绑定」即可清理剪贴板及历史。绑定使用当前 Windows 账户加密保存。若要换电脑，可用下面的命令在 PowerShell 里重新查看同一绑定码。
+3. 房主点「创建房间」及「复制房间号」。**只把 40 位房间号发给对方**。加入者在插件中粘贴房间号，点「加入房间」，无需进行任何服务器设置。不要把房主绑定码粘贴到房间号输入框。
 
-1. 下播后两人完全退出 OBS，把包内的 `obs-link` 复制到 `%ProgramData%\obs-studio\plugins\`。若已有旧版，请先备份并替换。确认 `obs-link\bin\64bit\` 目录下三个文件都在。不要双击 EXE。
-2. 新建一个独立发送场景，在另一个直播场景里添加来源「双人连线 · 房间」。双方分别选好发送场景和麦克风。一人点「创建房间」，复制并私发 12 位房号，另一人输入后点「加入房间」。一次有效，限 5 分钟。
-3. 先不推流，在两种不同的网络下试连。看到「直连」或「中转」后互相确认画面、声音和静音。用耳机，在高级音频属性将连线设为「监听并输出」，避免桌面音频重复收录。拖动和缩放来源完成布局。**结束要点「断开」**，隐藏来源或停止直播不会挂断。
-4. 想验证中转时，在下播、退出 OBS 后，可在两端 `room.json` 的 JSON 对象末尾、最后一个右花括号前加 `,"RelayOnly":true`，重开 OBS 并确认显示「中转」。测完恢复原文件。正常使用无需编辑。
+```powershell
+ssh -t $vps "sudo /usr/local/bin/obs-roomd -dir /var/lib/obs-link-v2 host-code"
+```
 
-## 5. 常见问题与维护
+## 5. 两端验收与排查
 
-- **建不了房**。在 PowerShell 运行 `Test-NetConnection $ip -Port 8443`。通过 SSH 在服务器运行 `sudo systemctl status obs-link --no-pager` 和 `sudo journalctl -u obs-link -n 40 --no-pager`。确认两人使用同一份插件包，服务器地址和双方系统时间正确。
-- **能配对，没有音视频**。检查 UDP/TCP 3478、UDP 49160–49200、安全组、自带防火墙、云主机公网回流、出网带宽与 OBS 编码组件。公司网络或云厂商若限制 UDP 或中转，仍可能无法连通。
-- **费用、隐私和限制**。建议专供信任的小组使用。服务器可以看到连接地址和配对信令，直连时对方也可能看到你的公网 IP。音视频走加密 WebRTC 数据通道。服务没有付费限额功能，开放互联网端口可能带来扫描或流量消耗。请关注账单。无需 B 站密钥，不提供 B 站站内邀请、PK 或礼物联动。
-- **重装和更新**。同一 IP 再运行安装命令会复用服务器凭证并重启服务，正在连线的人会断开。丢失安装包可以重新下载。证书有效期 3 年。凭证泄露、公网 IP 改变或证书到期时，先停服，保管好旧配置，生成新身份并重新分发。请在服务器上运行下面两条命令，再按第 3 步重新安装。泄露后请清除旧的下载副本。
+- 双方各建独立的发送场景，再在另一个直播场景添加「双人连线」，选好发送场景和麦克风。发送场景不可包含连线来源。两端使用耳机，设置「监听并输出」，避免桌面音频重复捕获监听设备。先不开播，用两个不同网络测试画面、声音和静音。隐藏来源不会挂断，请点「断开」。
+- **无法绑定或建房**。PowerShell 运行 `Test-NetConnection $ip -Port 8443`，在服务器运行 `sudo systemctl status obs-link --no-pager` 和 `sudo journalctl -u obs-link -n 40 --no-pager`。检查 IP、系统时间、证书和安全组。重新绑定失败时客户端保留上一次成功的配置。
+- **房号无效**。每个房间只接入一个人，创建后 5 分钟失效，断开后重新创建。两端与服务器都要用新版。房号包含地址和证书校验信息，公开房号可能让他人抢先接入。
+- **能配对，没有音视频**。检查 UDP/TCP 3478、UDP 49160–49200、安全组、主机防火墙、公网回流、出网带宽与 OBS 编码组件。若双方都需要中转，部分云厂商的公网地址映射不支持回流。运营商、公司网络限制或 UDP 被阻断也可能导致无法连线。
+- **验证中转**。可在两端完全退出 OBS 后，通过临时 PowerShell 会话设置 `$env:OBS_LINK_RELAY_ONLY="1"`，在该会话运行 `Start-Process "C:\Program Files\obs-studio\bin\64bit\obs64.exe" -WorkingDirectory "C:\Program Files\obs-studio\bin\64bit"`，看到「中转」后测试双向媒体。若安装路径不同请替换。结束时退出 OBS，关闭该 PowerShell 会话，再正常打开 OBS 即恢复自动选择。
+- **费用和隐私**。服务器需持续在线，可以看到双方地址和配对信令。直连可能向对方暴露公网 IP。中转凭证按会话签发，服务不限制账户总费用。建议设置费用告警，尽量限制防火墙来源。
 
-  ```bash
-  sudo systemctl stop obs-link
-  sudo mv /var/lib/obs-link "/var/lib/obs-link.backup-$(date +%s)"
-  ```
+## 6. 更新和停用
 
-- **停用**。运行 `sudo systemctl disable --now obs-link`，移除云防火墙业务规则。停服务不会自动停止云主机、公网 IPv4 或磁盘计费。彻底不用时，备份需要的数据后在云控制台检查并释放相应资源。
+同一公网 IP 再运行安装命令会复用已有身份并重启服务，正在连线的人会断开。密钥保存在服务器的 `/var/lib/obs-link-v2/` 目录，切勿共享。旧版的 `/var/lib/obs-link/` 不会被读取，升级后旧版凭证不能登录新版。
 
-本包面向 Ubuntu 24.04 x86-64 服务端及 Windows x64 OBS。云端使用回环地址、两个独立 Linux libobs 30.2.3 进程和模拟音视频验证。Windows 二进制为交叉编译的未签名测试版。真实 VPS、防火墙、跨运营商网络及 Windows 实机需要部署后验收。
+证书有效期 3 年。若绑定码泄露、IP 改变或证书到期，在服务器运行以下命令，再按第 3 步安装，并重新绑定房主端。加入者无需重装插件。
+
+```bash
+sudo systemctl stop obs-link
+sudo mv /var/lib/obs-link-v2 "/var/lib/obs-link-v2.backup-$(date +%s)"
+```
+
+停用请运行 `sudo systemctl disable --now obs-link` 并收回安全组业务规则。停止服务不会停止云主机、IP 或磁盘计费。彻底不用时先备份必要数据，再在云控制台检查并释放对应资源。
+
+云端已用回环地址和独立 Linux OBS 测试进程验证。系统服务安装、实际公网网络和未签名的 Windows x64 安装程序仍需在对应环境验收。

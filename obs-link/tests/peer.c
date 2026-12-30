@@ -1,4 +1,4 @@
-// Linux integration peer. Run two copies with different loopback addresses.
+// Linux integration peer. Each participant gets a separate private profile.
 #include <X11/Xlib.h>
 #include <assert.h>
 #include <obs.h>
@@ -171,8 +171,7 @@ int main(int argc, char **argv)
     obs_scene_t *program = obs_scene_create("Program");
     assert(obs_scene_add(clean, color) && obs_scene_add(program, color));
     bool room = !strncmp(scenario, "room-", 5);
-    obs_source_t *link =
-        obs_source_create(room ? "obs_link_room" : "obs_link_duo", "Return", NULL, NULL);
+    obs_source_t *link = obs_source_create("obs_link_room", "Return", NULL, NULL);
     assert(link);
     obs_sceneitem_t *tile = obs_scene_add(program, link);
     assert(tile);
@@ -186,37 +185,45 @@ int main(int argc, char **argv)
     obs_source_add_audio_capture_callback(link, recv_audio, NULL);
     obs_data_t *s = obs_source_get_settings(link);
     bool reject = !strcmp(scenario, "reject");
-    bool badkey = !strcmp(scenario, "wrong-key");
-    bool alone = !strcmp(scenario, "alone");
+    bool unbound = !strcmp(scenario, "unbound");
     bool test_reload = !strcmp(scenario, "reload");
     obs_data_set_string(s, "scene",
                         obs_source_get_uuid(obs_scene_get_source(reject ? program : clean)));
     obs_data_set_string(s, "mic", obs_source_get_uuid(mic));
-    if (room) {
-        if (side) {
-            FILE *f = fopen(getenv("LINK_CODE_FILE"), "r");
-            char code[20];
-            assert(f && fgets(code, sizeof code, f));
-            fclose(f);
-            obs_data_set_string(s, "room_number", code);
-        }
-    } else {
-        obs_data_set_string(s, "local_ip", side ? "127.0.0.2" : "127.0.0.1");
-        obs_data_set_string(s, "peer_ip", side ? "127.0.0.1" : "127.0.0.2");
-        obs_data_set_string(s, "secret", getenv("LINK_TEST_KEY"));
+    if (side) {
+        FILE *f = fopen(getenv("LINK_CODE_FILE"), "r");
+        char code[64];
+        assert(f && fgets(code, sizeof code, f));
+        fclose(f);
+        obs_data_set_string(s, "room_number", code);
     }
     obs_properties_t *options = obs_source_properties(link);
-    if (room)
-        assert(!obs_properties_get(options, "peer_ip"));
+    assert(!obs_properties_get(options, "peer_ip") && !obs_properties_get(options, "local_ip"));
     assert(obs_property_list_item_count(obs_properties_get(options, "scene")) >= 3);
     assert(obs_property_list_item_count(obs_properties_get(options, "mic")) >= 3);
     obs_properties_destroy(options);
-    if (test_reload) {
-        obs_source_save(link);
-        assert(!obs_data_has_user_value(s, "secret"));
-        obs_data_set_string(s, "secret", getenv("LINK_TEST_KEY"));
+    if (!strcmp(scenario, "room-direct") && !side) {
+        FILE *f = fopen(getenv("LINK_BIND_FILE"), "r");
+        char setup[128];
+        assert(f && fgets(setup, sizeof setup, f));
+        fclose(f);
+        obs_data_set_string(s, "host_setup", setup);
+        press(link, "bind_server");
+        assert(!obs_data_has_user_value(s, "host_setup"));
+        bool bound = false;
+        for (int i = 0; i < 80 && !bound; i++) {
+            os_sleep_ms(50);
+            options = obs_source_properties(link);
+            bound = obs_properties_get(options, "create_room") &&
+                    strstr(obs_property_description(obs_properties_get(options, "status")),
+                           "服务器已绑定");
+            obs_properties_destroy(options);
+        }
+        if (!bound)
+            status(link);
+        assert(bound && !received && !packets);
     }
-    press(link, room ? (side ? "join_room" : "create_room") : "toggle");
+    press(link, side ? "join_room" : "create_room");
     if (room) {
         assert(!obs_data_has_user_value(s, "room_number"));
         if (!side) {
@@ -226,8 +233,9 @@ int main(int argc, char **argv)
                 options = obs_source_properties(link);
                 obs_property_t *prop = obs_properties_get(options, "room_code");
                 if (prop) {
-                    const char *code = strpbrk(obs_property_description(prop), "0123456789");
-                    assert(code && strlen(code) == 14);
+                    const char *code = strpbrk(obs_property_description(prop),
+                                               "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+                    assert(code && strlen(code) == 44);
                     FILE *f = fopen(getenv("LINK_CODE_FILE"), "w");
                     assert(f && fputs(code, f) >= 0);
                     fclose(f);
@@ -240,10 +248,10 @@ int main(int argc, char **argv)
             assert(created);
         }
     }
-    assert(!obs_data_has_user_value(s, "secret"));
+    assert(!obs_data_has_user_value(s, "host_setup"));
     obs_data_release(s);
     uint64_t start = os_gettime_ns(), muted_at = 0;
-    int rounds = reject ? 25 : test_reload ? 25 : alone ? 55 : badkey ? 160 : 400;
+    int rounds = room ? 400 : 35;
     for (int i = 0; i < rounds; i++) {
         if (i % 50 == 0)
             status(link);
@@ -277,13 +285,15 @@ int main(int argc, char **argv)
         // Only the host presses disconnect. The guest must automatically reset.
         if (!side)
             press(link, "toggle");
-    } else if (!reject && !test_reload)
-        press(link, "toggle");
+    }
     os_sleep_ms(550);
     status(link);
     options = obs_source_properties(link);
     if (room)
         assert(obs_properties_get(options, "create_room"));
+    if (unbound)
+        assert(
+            strstr(obs_property_description(obs_properties_get(options, "status")), "绑定服务器"));
     if (reject || test_reload) {
         assert(strstr(obs_property_description(obs_properties_get(options, "status")), "连线来源"));
         assert(!received && !packets);
@@ -308,7 +318,7 @@ int main(int argc, char **argv)
                (unsigned long long)last_tone);
     printf("RESULT side=%d video=%d audio=%d tones=%d wrong=%d muted=%d\n", side, received, packets,
            loud, wrong, silent);
-    if (reject || alone || badkey || test_reload)
+    if (!room)
         return received || packets;
     return received < 25 || loud < 15 || wrong > 3 || silent < 8;
 }

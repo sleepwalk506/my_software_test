@@ -12,21 +12,21 @@ OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) { return "OBS Link · 双人连线"; }
 
 #define ROOM_ID "obs_link_room"
-#define LINK_ID "obs_link_duo"
-#define PORT "18533"
+#define ROOM_LEN 40
+#define SETUP_LEN 99
 #define QUEUE 8192
 
 struct link {
     obs_source_t *owner, *rx;
     pthread_mutex_t lock;
     pthread_t worker;
-    bool joinable, room, host, relay;
+    bool joinable, host, binding, relay;
     unsigned tx_port, rx_port;
-    char join_code[13], display_code[13];
+    char input[SETUP_LEN + 1], display_code[ROOM_LEN + 1];
     atomic_bool cancel, running, tx_stopped, destroying;
     atomic_uint_fast64_t last_rx;
     const char *state;
-    char local[16], peer[16], secret[80], scene_id[64], mic_id[64];
+    char scene_id[64], mic_id[64];
     struct obs_audio_info audio;
     size_t channels, head, count;
     float queue[2][QUEUE];
@@ -42,18 +42,6 @@ static void state(struct link *l, const char *message)
         obs_source_update_properties(l->owner);
 }
 
-static bool private_ip(const char *s)
-{
-    unsigned a, b, c, d;
-    char normal[16];
-    if (!s || strlen(s) > 15 || sscanf(s, "%3u.%3u.%3u.%3u", &a, &b, &c, &d) != 4 || a > 255 ||
-        b > 255 || c > 255 || d > 255)
-        return false;
-    snprintf(normal, sizeof normal, "%u.%u.%u.%u", a, b, c, d);
-    return !strcmp(s, normal) && (a == 10 || a == 127 || (a == 172 && b >= 16 && b < 32) ||
-                                  (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127));
-}
-
 static bool microphone(obs_source_t *src)
 {
     if (!src || obs_source_removed(src))
@@ -67,7 +55,7 @@ static void check_child(obs_source_t *parent, obs_source_t *child, void *param)
 {
     UNUSED_PARAMETER(parent);
     const char *id = obs_source_get_unversioned_id(child);
-    if (!strcmp(id, LINK_ID) || !strcmp(id, ROOM_ID))
+    if (!strcmp(id, ROOM_ID))
         *(bool *)param = true;
 }
 
@@ -210,20 +198,11 @@ static void receive_audio(void *ctx, obs_source_t *src, const struct audio_data 
 
 static obs_source_t *receiver(struct link *l)
 {
-    char url[256], options[256];
-    if (l->room) {
-        snprintf(url, sizeof url,
-                 "udp://127.0.0.1:%u?localaddr=127.0.0.1&overrun_nonfatal=1&fifo_size=4096",
-                 l->rx_port);
-        strcpy(options, "probesize=32768 analyzeduration=40000 flags=low_delay");
-    } else {
-        snprintf(url, sizeof url,
-                 "srt://%s:" PORT "?mode=listener&latency=65000&listen_timeout=4000000&timeout="
-                                  "3000000&enforced_encryption=1",
-                 l->local);
-        snprintf(options, sizeof options,
-                 "passphrase=%s probesize=32768 analyzeduration=40000 flags=low_delay", l->secret);
-    }
+    char url[160];
+    snprintf(url, sizeof url,
+             "udp://127.0.0.1:%u?localaddr=127.0.0.1&overrun_nonfatal=1&fifo_size=4096",
+             l->rx_port);
+    const char *options = "probesize=32768 analyzeduration=40000 flags=low_delay";
     obs_data_t *s = obs_data_create();
     obs_data_set_bool(s, "is_local_file", false);
     obs_data_set_bool(s, "restart_on_activate", false);
@@ -246,20 +225,12 @@ static obs_source_t *receiver(struct link *l)
 
 static obs_service_t *service(struct link *l)
 {
-    char url[256];
-    if (l->room)
-        snprintf(url, sizeof url, "udp://127.0.0.1:%u?pkt_size=1128", l->tx_port);
-    else
-        snprintf(
-            url, sizeof url,
-            "srt://%s:" PORT
-            "?mode=caller&latency=65000&connect_timeout=1500&enforced_encryption=1&pbkeylen=16",
-            l->peer);
+    char url[100];
+    snprintf(url, sizeof url, "udp://127.0.0.1:%u?pkt_size=1128", l->tx_port);
     obs_data_t *s = obs_data_create();
     obs_data_set_string(s, "server", url);
-    obs_data_set_bool(s, "use_auth", !l->room);
-    obs_data_set_string(s, "password", l->secret);
-    obs_service_t *svc = obs_service_create_private("rtmp_custom", "Link SRT", s);
+    obs_data_set_bool(s, "use_auth", false);
+    obs_service_t *svc = obs_service_create_private("rtmp_custom", "Link media", s);
     obs_data_release(s);
     return svc;
 }
@@ -276,7 +247,17 @@ static const char *room_error(const char *line)
     if (!strcmp(line, "END missing") || !strcmp(line, "END expired"))
         return "房间号无效、已使用或已过期";
     if (!strcmp(line, "END config"))
-        return "请安装同一台服务器生成的最新插件包";
+        return "绑定码无效，请从服务器重新复制";
+    if (!strcmp(line, "END unbound"))
+        return "首次建房请先绑定服务器";
+    if (!strcmp(line, "END bound"))
+        return "服务器已绑定，可以创建房间";
+    if (!strcmp(line, "END store"))
+        return "无法保存绑定，请检查用户目录";
+    if (!strcmp(line, "END address"))
+        return "无效的公网地址";
+    if (!strcmp(line, "END pin"))
+        return "服务器证书不匹配或已过期";
     if (!strcmp(line, "END busy"))
         return "服务器忙，请稍后再试";
     if (!strcmp(line, "END ended"))
@@ -286,17 +267,32 @@ static const char *room_error(const char *line)
     return "无法连接房间服务器";
 }
 
-static const char *room_wait(struct link *l, struct bridge *b)
+static void wipe(void *data, size_t len)
 {
-    char cmd[32];
-    if (l->host)
+    volatile unsigned char *ptr = data;
+    while (len--)
+        *ptr++ = 0;
+}
+
+static const char *room_wait(struct link *l, struct bridge *b, obs_source_t *scene,
+                             obs_source_t *mic)
+{
+    char cmd[128];
+    if (l->binding)
+        snprintf(cmd, sizeof cmd, "BIND %s\n", l->input);
+    else if (l->host)
         strcpy(cmd, "CREATE\n");
     else
-        snprintf(cmd, sizeof cmd, "JOIN %s\n", l->join_code);
-    if (!bridge_start(b, cmd))
+        snprintf(cmd, sizeof cmd, "JOIN %s\n", l->input);
+    bool started = bridge_start(b, cmd);
+    wipe(cmd, sizeof cmd);
+    wipe(l->input, sizeof l->input);
+    if (!started)
         return "无法启动 obs-link-rtc，请检查插件文件";
-    uint64_t deadline = os_gettime_ns() + 15000000000ULL;
+    uint64_t deadline = os_gettime_ns() + 26000000000ULL;
     while (!atomic_load(&l->cancel) && !obs_source_removed(l->owner)) {
+        if (!l->binding && (!clean_scene(scene) || !microphone(mic)))
+            return "场景含连线来源或输入已移除，已停止";
         int n = bridge_poll(b);
         if (n < 0)
             return "连线进程已退出";
@@ -307,10 +303,10 @@ static const char *room_wait(struct link *l, struct bridge *b)
             continue;
         }
         char *line = b->line;
-        if (!strncmp(line, "CODE ", 5) && strlen(line + 5) == 12 &&
-            strspn(line + 5, "0123456789") == 12) {
+        if (!strncmp(line, "CODE ", 5) && strlen(line + 5) == ROOM_LEN &&
+            strspn(line + 5, "0123456789ABCDEFGHJKMNPQRSTVWXYZ") == ROOM_LEN) {
             pthread_mutex_lock(&l->lock);
-            memcpy(l->display_code, line + 5, 13);
+            memcpy(l->display_code, line + 5, sizeof l->display_code);
             pthread_mutex_unlock(&l->lock);
             state(l, "等待对方加入 · 5 分钟内有效");
             deadline = os_gettime_ns() + 310000000000ULL;
@@ -351,6 +347,12 @@ static void *session(void *ctx)
     const char *error = "未连接";
     bool attached = false, recovering = false;
     struct bridge child = {0};
+    if (l->binding) {
+        error = room_wait(l, &child, scene, mic);
+        if (!error)
+            error = "绑定失败";
+        goto done;
+    }
     if (!clean_scene(scene)) {
         error = "请选择不含连线来源的独立场景";
         goto done;
@@ -364,15 +366,13 @@ static void *session(void *ctx)
         error = "需要单声道或立体声";
         goto done;
     }
-    if (l->room) {
-        error = room_wait(l, &child);
-        if (error)
-            goto done;
-        if (atomic_load(&l->cancel) || obs_source_removed(l->owner) || !clean_scene(scene) ||
-            !microphone(mic)) {
-            error = "已断开，请检查发送场景和麦克风";
-            goto done;
-        }
+    error = room_wait(l, &child, scene, mic);
+    if (error)
+        goto done;
+    if (atomic_load(&l->cancel) || obs_source_removed(l->owner) || !clean_scene(scene) ||
+        !microphone(mic)) {
+        error = "已断开，请检查发送场景和麦克风";
+        goto done;
     }
     l->channels = get_audio_channels(l->audio.speakers);
     l->head = l->count = 0;
@@ -429,9 +429,9 @@ static void *session(void *ctx)
     // Flush each AAC packet instead of batching speech into long PES packets.
     s = obs_data_create();
     obs_data_set_string(s, "muxer_settings", "flush_packets=1 pes_payload_size=256 max_delay=0");
-    out = obs_output_create("ffmpeg_mpegts_muxer", "Link SRT", s, NULL);
+    out = obs_output_create("ffmpeg_mpegts_muxer", "Link media", s, NULL);
     obs_data_release(s);
-    error = "缺少 OBS 的 x264、AAC 或 SRT 组件";
+    error = "缺少 OBS 的 x264、AAC 或 FFmpeg 组件";
     if (!ve || !ae || !svc || !out)
         goto done;
     obs_encoder_set_video(ve, video);
@@ -459,7 +459,7 @@ static void *session(void *ctx)
             error = "场景含连线来源或输入已移除，已停止";
             break;
         }
-        if (l->room) {
+        {
             int n;
             while ((n = bridge_poll(&child)) > 0) {
                 if (!strncmp(child.line, "END ", 4)) {
@@ -483,16 +483,14 @@ static void *session(void *ctx)
         bool up = obs_output_active(out);
         uint64_t last = atomic_load(&l->last_rx);
         bool down = last && os_gettime_ns() - last < 2000000000ULL && obs_source_get_width(rx) > 0;
-        const char *ok = !l->room   ? "双方已连接"
-                         : l->relay ? "双方已连接 · 中转"
-                                    : "双方已连接 · 直连";
+        const char *ok = l->relay ? "双方已连接 · 中转" : "双方已连接 · 直连";
         state(l, recovering ? "网络中断，正在恢复"
                  : up       ? (down ? ok : "已发送，等待对方画面")
                             : (down ? "已接收，正在重试发送" : "等待对方连接"));
         if (up && down)
             ticks = 0;
         else if (++ticks >= 600) {
-            error = l->room ? "音视频超时，请重新建房" : "连接超时，请检查地址、密钥和防火墙";
+            error = "音视频超时，请重新建房";
             break;
         }
         os_sleep_ms(100);
@@ -530,8 +528,7 @@ done:
         audio_output_close(audio);
     obs_source_release(mic);
     obs_source_release(scene);
-    memset(l->secret, 0, sizeof l->secret);
-    memset(l->join_code, 0, sizeof l->join_code);
+    wipe(l->input, sizeof l->input);
     state(l, error);
     atomic_store(&l->running, false);
     if (!atomic_load(&l->destroying))
@@ -585,7 +582,7 @@ static void render(void *data, gs_effect_t *effect)
 static void clear_secret(void *data, obs_data_t *s)
 {
     UNUSED_PARAMETER(data);
-    obs_data_unset_user_value(s, "secret");
+    obs_data_unset_user_value(s, "host_setup");
     obs_data_unset_user_value(s, "room_number");
 }
 
@@ -593,7 +590,6 @@ static void *create(obs_data_t *settings, obs_source_t *owner)
 {
     struct link *l = bzalloc(sizeof *l);
     l->owner = owner;
-    l->room = !strcmp(obs_source_get_unversioned_id(owner), ROOM_ID);
     pthread_mutex_init(&l->lock, NULL);
     atomic_init(&l->running, false);
     atomic_init(&l->cancel, false);
@@ -616,6 +612,43 @@ static void destroy(void *data)
     bfree(l);
 }
 
+// The Windows host secret never enters OBS settings or scene exports.
+// Only the explicit bind button accesses the clipboard.
+static bool read_setup(struct link *l, obs_data_t *s)
+{
+    bool ok = false;
+#ifdef _WIN32
+    UNUSED_PARAMETER(s);
+    if (!OpenClipboard(GetActiveWindow()))
+        return false;
+    HANDLE clip = GetClipboardData(CF_TEXT);
+    const char *data = clip ? GlobalLock(clip) : NULL;
+    size_t size = clip ? GlobalSize(clip) : 0;
+    if (data && size > SETUP_LEN && memchr(data, 0, size)) {
+#else
+    const char *data = obs_data_get_string(s, "host_setup");
+    if (data) {
+#endif
+        size_t n = 0;
+        for (; *data; ++data) {
+            if (strchr(" \r\n\t", *data))
+                continue;
+            if (n >= SETUP_LEN ||
+                !strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", *data))
+                break;
+            l->input[n++] = *data;
+        }
+        l->input[n] = 0;
+        ok = !*data && n == SETUP_LEN && !strncmp(l->input, "OBS2-", 5);
+    }
+#ifdef _WIN32
+    if (data)
+        GlobalUnlock(clip);
+    CloseClipboard();
+#endif
+    return ok;
+}
+
 static bool toggle(obs_properties_t *props, obs_property_t *button, void *data)
 {
     UNUSED_PARAMETER(props);
@@ -632,49 +665,40 @@ static bool toggle(obs_properties_t *props, obs_property_t *button, void *data)
     }
     atomic_store(&l->cancel, false);
     obs_data_t *s = obs_source_get_settings(l->owner);
-    const char *local = obs_data_get_string(s, "local_ip"),
-               *peer = obs_data_get_string(s, "peer_ip");
-    const char *key = obs_data_get_string(s, "secret");
-    if (l->room) {
-        l->host = !strcmp(obs_property_name(button), "create_room");
-        if (!l->host) {
-            const char *v = obs_data_get_string(s, "room_number");
-            size_t count = 0;
-            for (; *v && count < 12; ++v) {
-                if (*v == ' ' || *v == '-')
-                    continue;
-                if (*v < '0' || *v > '9')
-                    break;
-                l->join_code[count++] = *v;
-            }
-            l->join_code[count] = 0;
-            if (count != 12 || *v) {
-                state(l, "请输入 12 位房间号");
-                obs_data_release(s);
-                return true;
-            }
+    l->host = !strcmp(obs_property_name(button), "create_room");
+    l->binding = !strcmp(obs_property_name(button), "bind_server");
+    const char *invalid = NULL;
+    if (l->binding) {
+        if (!read_setup(l, s))
+            invalid = "请先复制完整的 OBS2- 房主绑定码";
+    } else if (!l->host) {
+        const char *v = obs_data_get_string(s, "room_number");
+        size_t count = 0;
+        for (; *v; ++v) {
+            if (strchr(" -\t\r\n", *v))
+                continue;
+            if (count >= ROOM_LEN ||
+                !strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", *v))
+                break;
+            l->input[count++] = *v;
         }
-    } else if (!private_ip(local) || !private_ip(peer) || !strcmp(local, peer)) {
-        state(l, "填写两个不同的内网 IPv4 地址");
-    } else if (strlen(key) < 16 || strlen(key) > 64 ||
-               strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
-                   strlen(key)) {
-        state(l, "请使用双方一致的 16–64 位字母、数字、_ 或 -");
-    } else {
-        strcpy(l->local, local);
-        strcpy(l->peer, peer);
-        strcpy(l->secret, key);
+        l->input[count] = 0;
+        if (*v || count != ROOM_LEN)
+            invalid = "请粘贴完整的房间号";
     }
-    if (l->room || l->secret[0]) {
+    clear_secret(l, s);
+    if (invalid) {
+        wipe(l->input, sizeof l->input);
+        state(l, invalid);
+    } else {
         snprintf(l->scene_id, sizeof l->scene_id, "%s", obs_data_get_string(s, "scene"));
         snprintf(l->mic_id, sizeof l->mic_id, "%s", obs_data_get_string(s, "mic"));
-        clear_secret(l, s);
         atomic_store(&l->running, true);
-        state(l, "正在连接");
+        state(l, l->binding ? "正在验证服务器" : "正在连接");
         if (!pthread_create(&l->worker, NULL, session, l))
             l->joinable = true;
         else {
-            memset(l->secret, 0, sizeof l->secret);
+            wipe(l->input, sizeof l->input);
             atomic_store(&l->running, false);
             state(l, "无法创建连线线程");
         }
@@ -704,7 +728,7 @@ static bool copy_code(obs_properties_t *props, obs_property_t *button, void *dat
     struct link *l = data;
     if (!l)
         return false;
-    char code[13];
+    char code[ROOM_LEN + 1];
     pthread_mutex_lock(&l->lock);
     memcpy(code, l->display_code, sizeof code);
     pthread_mutex_unlock(&l->lock);
@@ -727,7 +751,7 @@ static bool copy_code(obs_properties_t *props, obs_property_t *button, void *dat
 }
 #endif
 
-static obs_properties_t *source_properties(void *data, bool room)
+static obs_properties_t *properties(void *data)
 {
     struct link *l = data;
     bool run = l && atomic_load(&l->running);
@@ -743,19 +767,18 @@ static obs_properties_t *source_properties(void *data, bool room)
     obs_property_list_add_string(p, "选择麦克风输入", "");
     obs_enum_sources(list_mics, p);
     obs_property_set_enabled(p, !run);
-    if (!room) {
-        obs_property_set_enabled(
-            obs_properties_add_text(props, "local_ip", "本机 IP", OBS_TEXT_DEFAULT), !run);
-        obs_property_set_enabled(
-            obs_properties_add_text(props, "peer_ip", "对方 IP", OBS_TEXT_DEFAULT), !run);
-        obs_property_set_visible(
-            obs_properties_add_text(props, "secret", "本次连线密钥", OBS_TEXT_PASSWORD), !run);
-    } else if (!run) {
+    if (!run) {
         obs_properties_add_button(props, "create_room", "创建房间", toggle);
         obs_properties_add_text(props, "room_number", "房间号", OBS_TEXT_DEFAULT);
         obs_properties_add_button(props, "join_room", "加入房间", toggle);
+#ifdef _WIN32
+        obs_properties_add_button(props, "bind_server", "房主设置 · 从剪贴板绑定服务器", toggle);
+#else
+        obs_properties_add_text(props, "host_setup", "房主绑定码", OBS_TEXT_PASSWORD);
+        obs_properties_add_button(props, "bind_server", "绑定服务器", toggle);
+#endif
     }
-    char code[13] = {0};
+    char code[ROOM_LEN + 1] = {0};
     const char *msg = "未连接";
     if (l) {
         pthread_mutex_lock(&l->lock);
@@ -763,32 +786,25 @@ static obs_properties_t *source_properties(void *data, bool room)
         memcpy(code, l->display_code, sizeof code);
         pthread_mutex_unlock(&l->lock);
     }
-    if (room && code[0] && !stopping) {
-        char label[64];
-        snprintf(label, sizeof label, "房间号  %.4s %.4s %.4s", code, code + 4, code + 8);
+    if (code[0] && !stopping) {
+        char label[96];
+        snprintf(label, sizeof label, "房间号  %.8s %.8s %.8s %.8s %.8s", code, code + 8, code + 16,
+                 code + 24, code + 32);
         obs_properties_add_text(props, "room_code", label, OBS_TEXT_INFO);
 #ifdef _WIN32
         obs_properties_add_button(props, "copy_code", "复制房间号", copy_code);
 #endif
     }
     obs_properties_add_text(props, "status", stopping ? "正在断开" : msg, OBS_TEXT_INFO);
-    if (room && !run)
+    if (!run)
         return props;
-    p = obs_properties_add_button(props, "toggle", run ? "断开" : "连接", toggle);
+    p = obs_properties_add_button(props, "toggle", l->binding ? "取消" : "断开", toggle);
     obs_property_set_enabled(p, !stopping);
     return props;
 }
 
-static obs_properties_t *properties(void *data) { return source_properties(data, false); }
-static obs_properties_t *room_properties(void *data) { return source_properties(data, true); }
-static const char *room_name(void *unused)
-{
-    UNUSED_PARAMETER(unused);
-    return "双人连线 · 房间";
-}
-
 static struct obs_source_info link_info = {
-    .id = LINK_ID,
+    .id = ROOM_ID,
     .type = OBS_SOURCE_TYPE_INPUT,
     .output_flags =
         OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE,
@@ -808,10 +824,5 @@ bool obs_module_load(void)
 {
     obs_register_source(&feed_info);
     obs_register_source(&link_info);
-    struct obs_source_info room_info = link_info;
-    room_info.id = ROOM_ID;
-    room_info.get_name = room_name;
-    room_info.get_properties = room_properties;
-    obs_register_source(&room_info);
     return true;
 }

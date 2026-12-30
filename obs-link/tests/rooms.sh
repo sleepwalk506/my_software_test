@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Sourced by run.sh in the same OBS/FFmpeg environment as the SRT tests.
+# Sourced by run.sh. Only the test build permits loopback room addresses.
 set -euo pipefail
 umask 077
 (
     cd rtc
     go build -o ../build/obs-roomd ./cmd/roomd
-    go build -o ../build/obs-link-rtc ./cmd/peer
+    go build -ldflags='-X main.localTest=on' -o ../build/obs-link-rtc ./cmd/peer
 )
 work=$(mktemp -d "$PWD/build/room-test-XXXXXX")
 trap 'if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; wait "$server" || true; fi; rm -rf "$work"' EXIT
@@ -15,19 +15,18 @@ server=$!
 # Keep credentials and both test modules isolated from any installed plugin.
 cp build/obs-link.so build/obs-link-rtc "$work/"
 export LINK_CODE_FILE
+run_peer reject 0
+run_peer unbound 0
 for mode in room-direct room-relay; do
-    export LINK_TEST_MODULE="$work/obs-link.so"
     LINK_CODE_FILE="$work/$mode.code"
-    python3 - "$work" "$mode" <<'PY'
-from pathlib import Path
-import json,sys
-work = Path(sys.argv[1])
-cfg = json.loads((work/'state/room.json').read_bytes())
-cfg['RelayOnly'] = sys.argv[2]=='room-relay'
-(work/'room.json').write_text(json.dumps(cfg))
-PY
-    kill -0 "$server"
-    run_peer "$mode" 0 & first=$!
+    if [[ "$mode" == room-direct ]]; then
+        export OBS_LINK_RELAY_ONLY=0
+        LINK_BIND_FILE="$work/state/host.key" run_peer "$mode" 0 & first=$!
+    else
+        # Fresh helper, same Windows-equivalent host profile, no new binding.
+        export OBS_LINK_RELAY_ONLY=1
+        run_peer "$mode" 0 & first=$!
+    fi
     for i in {1..120}; do
         [[ ! -s "$LINK_CODE_FILE" ]] || break
         sleep 0.05
@@ -44,3 +43,6 @@ PY
         if grep -qF "$(cat "$LINK_CODE_FILE")" "$log"; then exit 1; fi
     done
 done
+test -s "$work/profile-0/OBS-Link/host-v2.dat"
+test ! -e "$work/profile-1/OBS-Link"
+run_peer reload 0

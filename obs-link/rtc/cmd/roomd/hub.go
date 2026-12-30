@@ -3,10 +3,9 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
+
 	"crypto/subtle"
-	"fmt"
-	"math/big"
+
 	"net"
 	"net/http"
 	"strings"
@@ -43,12 +42,6 @@ func newHub(token string) *hub {
 		limit: rate.NewLimiter(2, 12), slots: make(chan struct{}, 12)}
 }
 
-func publicIP(ip net.IP) bool {
-	v := ip.To4()
-	return v != nil && v.IsGlobalUnicast() && !v.IsPrivate() && v[0] != 0 && v[0] < 224 &&
-		!(v[0] == 100 && v[1]&192 == 64) && !(v[0] == 198 && v[1]&254 == 18)
-}
-
 const realm = "obs-link"
 
 func (h *hub) startRelay(bind, ip string) (*turn.Server, error) {
@@ -69,7 +62,7 @@ func (h *hub) startRelay(bind, ip string) (*turn.Server, error) {
 		if bind == "127.0.0.1" {
 			return peer.IsLoopback()
 		}
-		return publicIP(peer)
+		return protocol.PublicIP(peer)
 	}
 	server, err := turn.NewServer(turn.ServerConfig{
 		Realm: realm, AuthHandler: func(a *turn.RequestAttributes) (string, []byte, bool) {
@@ -96,11 +89,7 @@ func (h *hub) match(c *client, req message, now time.Time) string {
 	switch req.Type {
 	case "create":
 		for {
-			n, err := rand.Int(rand.Reader, big.NewInt(1_000_000_000_000))
-			if err != nil {
-				return "busy"
-			}
-			code := fmt.Sprintf("%012d", n.Int64())
+			code := protocol.Ticket()
 			if h.waiting[code] != nil {
 				continue
 			}
@@ -111,7 +100,7 @@ func (h *hub) match(c *client, req message, now time.Time) string {
 		}
 	case "join":
 		host := h.waiting[req.Code]
-		if !protocol.ValidCode(req.Code) || host == nil || !now.Before(host.expires) {
+		if !protocol.ValidTicket(req.Code) || host == nil || !now.Before(host.expires) {
 			return "missing"
 		}
 		delete(h.waiting, req.Code)
@@ -163,10 +152,25 @@ func send(ctx context.Context, ws *websocket.Conn, m message) error {
 }
 
 func (h *hub) signal(w http.ResponseWriter, r *http.Request) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || subtle.ConstantTimeCompare([]byte(token), []byte(h.token)) != 1 {
+	auth := r.Header.Get("Authorization")
+	token, hasToken := strings.CutPrefix(auth, "Bearer ")
+	host := hasToken && subtle.ConstantTimeCompare([]byte(token), []byte(h.token)) == 1
+	ticket, guest := strings.CutPrefix(auth, "Room ")
+	if !host && !guest {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
+	}
+	// Reject stale or unknown tickets before reserving a WebSocket slot.
+	// The match step rechecks and consumes the ticket atomically.
+	if guest {
+		h.mu.Lock()
+		owner := h.waiting[ticket]
+		active := owner != nil && time.Now().Before(owner.expires)
+		h.mu.Unlock()
+		if !active {
+			http.Error(w, "missing", http.StatusNotFound)
+			return
+		}
 	}
 	if !h.limit.Allow() {
 		http.Error(w, "busy", 429)
@@ -192,6 +196,15 @@ func (h *hub) signal(w http.ResponseWriter, r *http.Request) {
 	err = wsjson.Read(first, ws, &req)
 	stop()
 	if err != nil {
+		return
+	}
+	// The transport role, not a peer-supplied message, controls access.
+	if host && req.Type == "check" {
+		send(ctx, ws, message{Type: "bound"})
+		return
+	}
+	if (guest && (req.Type != "join" || req.Code != ticket)) || (host && req.Type != "create") {
+		send(ctx, ws, message{Type: "denied"})
 		return
 	}
 	// Only waiting, match and a single offer or answer can be queued.

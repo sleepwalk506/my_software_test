@@ -5,16 +5,17 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
+
 	"strings"
 	"sync"
 	"time"
@@ -28,27 +29,66 @@ import (
 
 type message = protocol.Message
 
-func dial(ctx context.Context, cfg protocol.Config) (*websocket.Conn, string) {
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM([]byte(cfg.Certificate)) || net.ParseIP(cfg.IP).To4() == nil || len(cfg.Token) != 64 {
-		return nil, "config"
+// Loopback is deliberately unavailable in the distributed helper. The
+// integration runner builds a separate test binary with -X main.localTest=on.
+var localTest string
+
+func pinnedTLS(route protocol.Route) *tls.Config {
+	// A self-hosted VPS may have no DNS name or public CA. Replace default
+	// WebPKI verification with a mandatory pin AND normal x509 validation,
+	// before sending any HTTP header. No unpinned fallback.
+	return &tls.Config{MinVersion: tls.VersionTLS13, ServerName: route.IP,
+		InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) != 1 || (len(route.Pin) != 12 && len(route.Pin) != 32) {
+				return errPin
+			}
+			leaf := state.PeerCertificates[0]
+			sum := sha256.Sum256(leaf.Raw)
+			if subtle.ConstantTimeCompare(route.Pin, sum[:len(route.Pin)]) != 1 {
+				return errPin
+			}
+			roots := x509.NewCertPool()
+			roots.AddCert(leaf)
+			if _, err := leaf.Verify(x509.VerifyOptions{DNSName: route.IP, Roots: roots}); err != nil {
+				return errPin
+			}
+			return nil
+		}}
+}
+
+var errPin = errors.New("room identity mismatch")
+
+func dial(ctx context.Context, route protocol.Route, token, ticket string) (*websocket.Conn, string) {
+	if !protocol.PublicIP(net.ParseIP(route.IP)) && !(localTest == "on" && route.IP == "127.0.0.1") {
+		return nil, "address"
 	}
-	httpClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
-		MinVersion: tls.VersionTLS13, RootCAs: roots}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	opts := &websocket.DialOptions{HTTPClient: httpClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + cfg.Token}}}
+	auth := "Room " + ticket
+	if token != "" {
+		if len(route.Pin) != 32 || len(token) != 64 || ticket != "" {
+			return nil, "config"
+		}
+		auth = "Bearer " + token
+	} else if !protocol.ValidTicket(ticket) || len(route.Pin) != 12 {
+		return nil, "missing"
+	}
+	httpClient := &http.Client{Transport: &http.Transport{TLSClientConfig: pinnedTLS(route)},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	opts := &websocket.DialOptions{HTTPClient: httpClient, HTTPHeader: http.Header{"Authorization": {auth}}}
 	t, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	ws, res, err := websocket.Dial(t, "wss://"+cfg.IP+":8443/v1", opts)
+	ws, res, err := websocket.Dial(t, "wss://"+route.IP+":8443/v2", opts)
 	if err != nil {
 		if res != nil && res.StatusCode == 429 {
 			return nil, "busy"
 		}
+		if res != nil && res.StatusCode == 404 && ticket != "" {
+			return nil, "missing"
+		}
 		if res != nil && res.StatusCode == 401 {
 			return nil, "config"
 		}
-		var verify *tls.CertificateVerificationError
-		if errors.As(err, &verify) {
-			return nil, "config"
+		if errors.Is(err, errPin) {
+			return nil, "pin"
 		}
 		return nil, "network"
 	}
@@ -56,7 +96,7 @@ func dial(ctx context.Context, cfg protocol.Config) (*websocket.Conn, string) {
 	return ws, ""
 }
 
-func connection(cfg protocol.Config, m message) (*rtc.PeerConnection, error) {
+func connection(cfg protocol.Route, m message) (*rtc.PeerConnection, error) {
 	var se rtc.SettingEngine
 	logger := logging.NewDefaultLoggerFactory()
 	logger.Writer = io.Discard
@@ -75,7 +115,7 @@ func connection(cfg protocol.Config, m message) (*rtc.PeerConnection, error) {
 		{URLs: []string{"stun:" + server}},
 		{URLs: []string{"turn:" + server + "?transport=udp", "turn:" + server + "?transport=tcp"}, Username: m.Username, Credential: m.Password},
 	}}
-	if cfg.RelayOnly {
+	if os.Getenv("OBS_LINK_RELAY_ONLY") == "1" {
 		config.ICETransportPolicy = rtc.ICETransportPolicyRelay
 	}
 	return rtc.NewAPI(rtc.WithSettingEngine(se)).NewPeerConnection(config)
@@ -189,7 +229,7 @@ func media(ctx context.Context, cancel context.CancelFunc, pc *rtc.PeerConnectio
 	}
 }
 
-func call(ctx context.Context, ws *websocket.Conn, cfg protocol.Config, m message, host bool) string {
+func call(ctx context.Context, ws *websocket.Conn, cfg protocol.Route, m message, host bool) string {
 	pc, err := connection(cfg, m)
 	if err != nil {
 		return "rtc"
@@ -252,40 +292,50 @@ func call(ctx context.Context, ws *websocket.Conn, cfg protocol.Config, m messag
 }
 
 func run(ctx context.Context, cmd string) string {
-	req := message{Type: "create"}
-	if cmd != "CREATE" {
-		code, ok := strings.CutPrefix(cmd, "JOIN ")
-		if !ok || !protocol.ValidCode(code) {
+	var host protocol.Host
+	var err error
+	var req message
+	var setup string
+	switch {
+	case cmd == "CREATE":
+		host, err = loadHost()
+		if err != nil {
+			return "unbound"
+		}
+		req.Type = "create"
+	case strings.HasPrefix(cmd, "BIND "):
+		setup = strings.TrimSpace(strings.TrimPrefix(cmd, "BIND "))
+		host, err = protocol.ParseHost(setup)
+		if err != nil {
+			return "config"
+		}
+		req.Type = "check"
+	case strings.HasPrefix(cmd, "JOIN "):
+		// Never load or send this computer's own host credential for a join,
+		// even if this user previously hosted on another server.
+		host.Route, req.Code, err = protocol.ParseRoom(strings.TrimPrefix(cmd, "JOIN "))
+		if err != nil {
 			return "missing"
 		}
-		req = message{Type: "join", Code: code}
+		req.Type = "join"
+	default:
+		return "missing"
 	}
-	path, err := os.Executable()
-	if err != nil {
-		return "config"
-	}
-	raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), "room.json"))
-	var cfg protocol.Config
-	if err != nil || json.Unmarshal(raw, &cfg) != nil {
-		return "config"
-	}
-	ws, reason := dial(ctx, cfg)
+	ws, reason := dial(ctx, host.Route, host.Token, req.Code)
 	if ws == nil {
 		return reason
 	}
 	defer ws.CloseNow()
-	t, stop := context.WithTimeout(ctx, 10*time.Second)
+	t, stop := context.WithTimeout(ctx, 5*time.Second)
 	err = wsjson.Write(t, ws, req)
 	stop()
 	if err != nil {
 		return "network"
 	}
+	wait := 10 * time.Second
+	waiting := false
 	for {
 		var m message
-		wait := 15 * time.Second
-		if req.Type == "create" {
-			wait += protocol.Lifetime
-		}
 		t, stop = context.WithTimeout(ctx, wait)
 		err = wsjson.Read(t, ws, &m)
 		stop()
@@ -293,16 +343,35 @@ func run(ctx context.Context, cmd string) string {
 			return "network"
 		}
 		switch m.Type {
-		case "waiting":
-			if !protocol.ValidCode(m.Code) {
+		case "bound":
+			if req.Type != "check" {
 				return "network"
 			}
-			fmt.Println("CODE", m.Code)
+			if saveHost(setup) != nil {
+				return "store"
+			}
+			return "bound"
+		case "waiting":
+			if req.Type != "create" || waiting {
+				return "network"
+			}
+			code, err := host.Room(m.Code)
+			if err != nil {
+				return "network"
+			}
+			fmt.Println("CODE", code)
+			wait = protocol.Lifetime + 15*time.Second
+			waiting = true
 		case "match":
+			if req.Type != "join" && !waiting {
+				return "network"
+			}
 			fmt.Println("MATCH")
-			return call(ctx, ws, cfg, m, req.Type == "create")
+			return call(ctx, ws, host.Route, m, waiting)
 		case "missing", "expired", "busy":
 			return m.Type
+		case "denied":
+			return "config"
 		default:
 			return "network"
 		}

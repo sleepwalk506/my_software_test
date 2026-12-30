@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build an unconfigured kit. Never package state files or live invitations."""
+"""Build separate public client and server packages with no credentials."""
 import io
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ os.chdir(root)
 sources = [
     Path(p) for p in (
         ".gitignore", "obs-link.c", "room-bridge.h", "LICENSE", "README.md",
-        "build-room.sh", "build-windows.sh", "rtc/go.mod", "rtc/go.sum",
+        "setup.nsi", "build-room.sh", "build-windows.sh", "rtc/go.mod", "rtc/go.sum",
         "tests/peer.c", "tests/run.sh", "tests/rooms.sh", "tests/bundle.sh",
         "server/DEPLOY.md", "server/install.sh", "server/obs-link.service", "server/package.py"
     )
@@ -44,20 +44,22 @@ def add_notices(z):
         z.write(path, "licenses/" + name)
 
 
-with ZipFile(build / "obs-link-room-source.zip", "w", ZIP_DEFLATED) as z:
+with ZipFile(build / "licenses.zip", "w", ZIP_DEFLATED) as z:
+    add_notices(z)
+with ZipFile(build / "obs-link-universal-source.zip", "w", ZIP_DEFLATED) as z:
     add_sources(z)
-with ZipFile(build / "windows-template.zip", "w", ZIP_DEFLATED) as z:
+with ZipFile(build / "obs-link-universal-windows-x64.zip", "w", ZIP_DEFLATED) as z:
     for filename in ("obs-link.dll", "obs-link-rtc.exe"):
         rel = Path("obs-link/bin/64bit") / filename
         z.write(build / "windows" / rel, str(rel))
     z.writestr("obs-link/data/", b"", compress_type=0)
     z.write("server/DEPLOY.md", "server/DEPLOY.md")
     z.write("README.md", "README.md")
-    z.write(build / "obs-link-room-source.zip", "source.zip")
+    z.write(build / "obs-link-universal-source.zip", "source.zip")
     add_notices(z)
 payload = io.BytesIO()
 with tarfile.open(fileobj=payload, mode="w:gz") as tar:
-    for entry in (build / "linux/obs-roomd", build / "windows-template.zip",
+    for entry in (build / "linux/obs-roomd",
                   Path("server/obs-link.service"), Path("server/install.sh")):
         info = tar.gettarinfo(str(entry), entry.name)
         info.uid = info.gid = 0
@@ -65,8 +67,8 @@ with tarfile.open(fileobj=payload, mode="w:gz") as tar:
         info.mode = 0o755 if entry.name in ("install.sh", "obs-roomd") else 0o644
         with entry.open("rb") as f:
             tar.addfile(info, f)
-with ZipFile(build / "obs-link-room-server-linux-x64.zip", "w", ZIP_DEFLATED) as z:
+with ZipFile(build / "obs-link-v2-server-linux-x64.zip", "w", ZIP_DEFLATED) as z:
     z.writestr("server.tar.gz", payload.getvalue())
     z.write("server/DEPLOY.md", "DEPLOY.md")
-    z.write(build / "obs-link-room-source.zip", "source.zip")
+    z.write(build / "obs-link-universal-source.zip", "source.zip")
     add_notices(z)

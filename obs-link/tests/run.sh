@@ -27,7 +27,7 @@ run_peer() {
     local scenario="$1" side="$2" log="build/$1-$2.log"
     local cfg="$PWD/build/config/$1-$2"
     mkdir -p "$cfg"
-    if ! XDG_CONFIG_HOME="$cfg" timeout 25 build/peer "$side" "$PWD/build/obs-link.so" "$scenario" > "$log" 2>&1; then
+    if ! XDG_CONFIG_HOME="$cfg" timeout 25 build/peer "$side" "${LINK_TEST_MODULE:-$PWD/build/obs-link.so}" "$scenario" > "$log" 2>&1; then
         echo "$scenario $side failed. See $log" >&2
         return 1
     fi
@@ -36,6 +36,10 @@ run_peer() {
 }
 export LINK_TEST_KEY
 LINK_TEST_KEY=$(key)
+if [[ "${1:-}" == rooms ]]; then
+    source tests/rooms.sh
+    exit 0
+fi
 run_peer reject 0
 run_peer alone 0
 run_peer reload 0

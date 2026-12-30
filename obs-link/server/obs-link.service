@@ -1,0 +1,29 @@
+[Unit]
+Description=OBS Link private rooms and TURN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=room.json:/var/lib/obs-link/room.json
+LoadCredential=server.crt:/var/lib/obs-link/server.crt
+LoadCredential=server.key:/var/lib/obs-link/server.key
+ExecStart=/usr/local/bin/obs-roomd -dir %d -bind 0.0.0.0 serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+MemoryMax=512M
+LimitNOFILE=2048
+
+[Install]
+WantedBy=multi-user.target

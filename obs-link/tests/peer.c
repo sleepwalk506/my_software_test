@@ -25,10 +25,7 @@ static void *init(obs_data_t *s, obs_source_t *src)
     (void)s;
     return src;
 }
-static void noop(void *p)
-{
-    (void)p;
-}
+static void noop(void *p) { (void)p; }
 static uint32_t w(void *p)
 {
     (void)p;
@@ -52,7 +49,8 @@ static void draw(void *p, gs_effect_t *unused)
 
 static struct obs_source_info color_info = {.id = "duo_test_color",
                                             .type = OBS_SOURCE_TYPE_INPUT,
-                                            .output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW,
+                                            .output_flags =
+                                                OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW,
                                             .get_name = label,
                                             .create = init,
                                             .destroy = noop,
@@ -111,11 +109,11 @@ static void module(const char *file, const char *dir)
     assert(obs_open_module(&m, file, dir) == MODULE_SUCCESS && obs_init_module(m));
 }
 
-static void press(obs_source_t *src)
+static void press(obs_source_t *src, const char *button)
 {
     obs_properties_t *p = obs_source_properties(src);
     assert(p);
-    obs_property_t *b = obs_properties_get(p, "toggle");
+    obs_property_t *b = obs_properties_get(p, button);
     assert(b);
     obs_property_button_clicked(b, src);
     obs_properties_destroy(p);
@@ -125,8 +123,8 @@ static void status(obs_source_t *src)
 {
     obs_properties_t *p = obs_source_properties(src);
     printf("STATUS %d %s video=%d audio=%d tones=%d wrong=%d silent=%d\n", side,
-           obs_property_description(obs_properties_get(p, "status")), received, packets, loud, wrong,
-           silent);
+           obs_property_description(obs_properties_get(p, "status")), received, packets, loud,
+           wrong, silent);
     fflush(stdout);
     obs_properties_destroy(p);
 }
@@ -172,7 +170,9 @@ int main(int argc, char **argv)
     obs_scene_t *clean = obs_scene_create("Clean");
     obs_scene_t *program = obs_scene_create("Program");
     assert(obs_scene_add(clean, color) && obs_scene_add(program, color));
-    obs_source_t *link = obs_source_create("obs_link_duo", "Return", NULL, NULL);
+    bool room = !strncmp(scenario, "room-", 5);
+    obs_source_t *link =
+        obs_source_create(room ? "obs_link_room" : "obs_link_duo", "Return", NULL, NULL);
     assert(link);
     obs_sceneitem_t *tile = obs_scene_add(program, link);
     assert(tile);
@@ -192,10 +192,22 @@ int main(int argc, char **argv)
     obs_data_set_string(s, "scene",
                         obs_source_get_uuid(obs_scene_get_source(reject ? program : clean)));
     obs_data_set_string(s, "mic", obs_source_get_uuid(mic));
-    obs_data_set_string(s, "local_ip", side ? "127.0.0.2" : "127.0.0.1");
-    obs_data_set_string(s, "peer_ip", side ? "127.0.0.1" : "127.0.0.2");
-    obs_data_set_string(s, "secret", getenv("LINK_TEST_KEY"));
+    if (room) {
+        if (side) {
+            FILE *f = fopen(getenv("LINK_CODE_FILE"), "r");
+            char code[20];
+            assert(f && fgets(code, sizeof code, f));
+            fclose(f);
+            obs_data_set_string(s, "room_number", code);
+        }
+    } else {
+        obs_data_set_string(s, "local_ip", side ? "127.0.0.2" : "127.0.0.1");
+        obs_data_set_string(s, "peer_ip", side ? "127.0.0.1" : "127.0.0.2");
+        obs_data_set_string(s, "secret", getenv("LINK_TEST_KEY"));
+    }
     obs_properties_t *options = obs_source_properties(link);
+    if (room)
+        assert(!obs_properties_get(options, "peer_ip"));
     assert(obs_property_list_item_count(obs_properties_get(options, "scene")) >= 3);
     assert(obs_property_list_item_count(obs_properties_get(options, "mic")) >= 3);
     obs_properties_destroy(options);
@@ -204,7 +216,30 @@ int main(int argc, char **argv)
         assert(!obs_data_has_user_value(s, "secret"));
         obs_data_set_string(s, "secret", getenv("LINK_TEST_KEY"));
     }
-    press(link);
+    press(link, room ? (side ? "join_room" : "create_room") : "toggle");
+    if (room) {
+        assert(!obs_data_has_user_value(s, "room_number"));
+        if (!side) {
+            bool created = false;
+            for (int i = 0; i < 100 && !created; i++) {
+                os_sleep_ms(50);
+                options = obs_source_properties(link);
+                obs_property_t *prop = obs_properties_get(options, "room_code");
+                if (prop) {
+                    const char *code = strpbrk(obs_property_description(prop), "0123456789");
+                    assert(code && strlen(code) == 14);
+                    FILE *f = fopen(getenv("LINK_CODE_FILE"), "w");
+                    assert(f && fputs(code, f) >= 0);
+                    fclose(f);
+                    created = true;
+                }
+                obs_properties_destroy(options);
+            }
+            if (!created)
+                status(link);
+            assert(created);
+        }
+    }
     assert(!obs_data_has_user_value(s, "secret"));
     obs_data_release(s);
     uint64_t start = os_gettime_ns(), muted_at = 0;
@@ -238,11 +273,17 @@ int main(int argc, char **argv)
         assert(obs_scene_add(clean, link));
         os_sleep_ms(650);
     }
-    if (!reject && !test_reload)
-        press(link);
+    if (room) {
+        // Only the host presses disconnect. The guest must automatically reset.
+        if (!side)
+            press(link, "toggle");
+    } else if (!reject && !test_reload)
+        press(link, "toggle");
     os_sleep_ms(550);
     status(link);
     options = obs_source_properties(link);
+    if (room)
+        assert(obs_properties_get(options, "create_room"));
     if (reject || test_reload) {
         assert(strstr(obs_property_description(obs_properties_get(options, "status")), "连线来源"));
         assert(!received && !packets);

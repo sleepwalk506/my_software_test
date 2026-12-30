@@ -1,1 +1,8 @@
 /build/
+/rtc/peer
+/rtc/roomd
+/state/
+room.json
+server.key
+server.crt
+*invite*.zip
